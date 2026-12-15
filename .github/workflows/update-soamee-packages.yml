@@ -104,7 +104,7 @@ jobs:
             );
           }
 
-          async function fetchLatestVersion(name) {
+          async function fetchStableVersions(name) {
             const response = await fetch(`${REGISTRY}/${name.replace('/', '%2f')}`, {
               headers: {
                 accept: 'application/vnd.npm.install-v1+json',
@@ -118,20 +118,46 @@ jobs:
                 `Registry request for ${name} failed with status ${response.status}`,
               );
             }
-            const latest = (await response.json())['dist-tags']?.latest;
-            if (!latest)
-              throw new Error(`The registry did not report a latest version for ${name}`);
-            return latest;
+            const versions = Object.keys((await response.json()).versions ?? {}).filter(
+              (version) => /^\d+\.\d+\.\d+$/.test(version),
+            );
+            if (versions.length === 0)
+              throw new Error(`The registry did not report stable versions for ${name}`);
+            return versions;
           }
 
+          const parse = (version) => version.split('.').map(Number);
+
           function isNewer({ candidate, current }) {
-            const candidateParts = candidate.split('.').map(Number);
-            const currentParts = current.split('.').map(Number);
+            const candidateParts = parse(candidate);
+            const currentParts = parse(current);
             for (let index = 0; index < 3; index += 1) {
               if (candidateParts[index] !== currentParts[index])
                 return candidateParts[index] > currentParts[index];
             }
             return false;
+          }
+
+          // Never cross a breaking boundary: same major, or same minor while the
+          // major is 0 (semver: 0.x minors are breaking). Majors are a manual PR.
+          function sameLine({ candidate, current }) {
+            const [cMajor, cMinor] = parse(candidate);
+            const [major, minor] = parse(current);
+            return cMajor === major && (major !== 0 || cMinor === minor);
+          }
+
+          function pickUpdate({ versions, current }) {
+            const sameLineNewer = versions
+              .filter((candidate) => sameLine({ candidate, current }))
+              .filter((candidate) => isNewer({ candidate, current }))
+              .sort((a, b) => (isNewer({ candidate: a, current: b }) ? 1 : -1));
+            const target = sameLineNewer.at(-1);
+            const newerOutside = versions
+              .filter((candidate) => !sameLine({ candidate, current }))
+              .filter((candidate) => isNewer({ candidate, current }))
+              .sort((a, b) => (isNewer({ candidate: a, current: b }) ? 1 : -1))
+              .at(-1);
+            return { target, newerOutside };
           }
 
           function applyUpdate({ manifestPath, name, range, nextRange }) {
@@ -179,11 +205,11 @@ jobs:
             process.exit(0);
           }
 
-          const latestVersions = new Map(
+          const publishedVersions = new Map(
             await Promise.all(
               [...new Set(declarations.map(({ name }) => name))].map(async (name) => [
                 name,
-                await fetchLatestVersion(name),
+                await fetchStableVersions(name),
               ]),
             ),
           );
@@ -204,9 +230,18 @@ jobs:
 
             const [, prefix, major, minor, patch] = parsedRange;
             const current = `${major}.${minor}.${patch}`;
-            const latest = latestVersions.get(name);
+            const { target: latest, newerOutside } = pickUpdate({
+              versions: publishedVersions.get(name),
+              current,
+            });
 
-            if (!isNewer({ candidate: latest, current })) {
+            if (newerOutside) {
+              console.log(
+                `- ${name} (${location}): ${newerOutside} exists in a newer major line, not applied (manual upgrade)`,
+              );
+            }
+
+            if (!latest) {
               console.log(`- ${name} (${location}): up to date on ${current}`);
               continue;
             }
@@ -222,7 +257,7 @@ jobs:
 
           if (updates.length === 0) {
             console.log(
-              'Every @soamee/* dependency is already on its latest published version.',
+              'Every @soamee/* dependency is already on its latest version within its major.',
             );
             publishOutputs({ updates, summary: '' });
             process.exit(0);
